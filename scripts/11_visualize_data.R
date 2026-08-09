@@ -4,8 +4,11 @@ library(tidycensus)
 library(dplyr)
 library(sf)
 library(tigris)
+library(rmapshaper)
 library(leaflet)
+library(leaflet.extras)
 library(htmltools)
+library(htmlwidgets)
 library(mapview)
 library(webshot2)
 library(magick)
@@ -53,6 +56,7 @@ for (current_year in target_years) {
   hsi_map <- hsi_map |>
     addPolygons(
       data = year_data,
+      layerId = ~paste0(GEOID, "_", current_year),
       fillColor = ~pal_hsi(idx_hsi_score),
       weight = 0.3,
       color = "white",
@@ -73,6 +77,7 @@ for (current_year in target_years) {
   health_map <- health_map |>
     addPolygons(
       data = year_data,
+      layerId = ~paste0(GEOID, "_", current_year),
       fillColor = ~pal_health(health_outcomes_index),
       weight = 0.3,
       color = "white",
@@ -91,6 +96,7 @@ for (current_year in target_years) {
     wealth_map <- wealth_map |>
       addPolygons(
         data = year_data,
+        layerId = ~paste0(GEOID, "_", current_year),
         fillColor = ~pal_wealth(idx_wealth_score),
         weight = 0.3,
         color = "white",
@@ -107,15 +113,109 @@ for (current_year in target_years) {
 }
 
 # 7. Add controls and legends to their respective maps
+search_js <- "
+function(el, x) {
+  var map = this;
+
+  // Build a simple search box and inject it into the map
+  var SearchControl = L.Control.extend({
+    options: { position: 'topleft' },
+    onAdd: function(map) {
+      var container = L.DomUtil.create('div', 'leaflet-bar');
+      container.style.background = 'white';
+      container.style.padding = '4px';
+
+      var input = L.DomUtil.create('input', '', container);
+      input.type = 'text';
+      input.placeholder = 'Search address...';
+      input.style.width = '220px';
+      input.style.padding = '4px';
+
+      var results = L.DomUtil.create('div', '', container);
+      results.style.background = 'white';
+      results.style.maxHeight = '200px';
+      results.style.overflowY = 'auto';
+
+      L.DomEvent.disableClickPropagation(container);
+      L.DomEvent.disableScrollPropagation(container);
+
+      var timeout = null;
+      L.DomEvent.on(input, 'input', function() {
+        clearTimeout(timeout);
+        var q = input.value;
+        results.innerHTML = '';
+        if (q.length < 3) return;
+
+        timeout = setTimeout(function() {
+          fetch('https://nominatim.openstreetmap.org/search?format=json&q=' + encodeURIComponent(q))
+            .then(function(res) { return res.json(); })
+            .then(function(data) {
+              results.innerHTML = '';
+              data.forEach(function(item) {
+                var row = L.DomUtil.create('div', '', results);
+                row.textContent = item.display_name;
+                row.style.padding = '4px';
+                row.style.cursor = 'pointer';
+                row.style.borderTop = '1px solid #eee';
+                L.DomEvent.on(row, 'click', function() {
+                  input.value = item.display_name;
+                  results.innerHTML = '';
+                  locateTract(parseFloat(item.lat), parseFloat(item.lon));
+                });
+              });
+            });
+        }, 400); // debounce so we don't hammer Nominatim on every keystroke
+      });
+
+      return container;
+    }
+  });
+
+  map.addControl(new SearchControl());
+
+  function locateTract(lat, lon) {
+    var pt = turf.point([lon, lat]);
+    var found = null;
+
+    map.eachLayer(function(layer) {
+      if (found) return;
+      if (!map.hasLayer(layer)) return;   // skip inactive/hidden base groups
+      if (layer.feature || (layer.toGeoJSON && layer.getLatLngs)) {
+        try {
+          var gj = layer.toGeoJSON();
+          if (gj.geometry && (gj.geometry.type === 'Polygon' || gj.geometry.type === 'MultiPolygon')) {
+            if (turf.booleanPointInPolygon(pt, gj)) {
+              found = layer;
+            }
+          }
+        } catch (err) {}
+      }
+    });
+
+    var latlng = L.latLng(lat, lon);
+    if (found) {
+      map.setView(latlng, 12);
+      found.openPopup(latlng);
+    } else {
+      alert('No tract found at that address — it may be outside the mapped area.');
+    }
+  }
+}
+"
+
 hsi_map <- hsi_map |>
-  addLayersControl(baseGroups = c("2024", setdiff(as.character(target_years), "2024")), options = layersControlOptions(collapsed = FALSE), position = "topright") |>
-  addLegend(pal = pal_hsi, values = c(0, 100), title = "Housing Stability Index", position = "bottomright")
+  addLayersControl(baseGroups = c("2024", setdiff(as.character(target_years), "2024")), 
+                    options = layersControlOptions(collapsed = FALSE), position = "topright") |>
+  addLegend(pal = pal_hsi, values = c(0, 100), title = "Housing Stability Index", position = "bottomright") |>
+  onRender(search_js)
 health_map <- health_map |>
   addLayersControl(baseGroups = c("2024", setdiff(as.character(target_years), "2024")), options = layersControlOptions(collapsed = FALSE), position = "topright") |>
-  addLegend(pal = pal_health, values = c(0, 100), title = "Health Outcomes Index", position = "bottomright")
+  addLegend(pal = pal_health, values = c(0, 100), title = "Health Outcomes Index", position = "bottomright") |>
+  onRender(search_js)
 wealth_map <- wealth_map |>
   addLayersControl(baseGroups = c("2024", setdiff(as.character(target_years), "2024")), options = layersControlOptions(collapsed = FALSE), position = "topright") |>
-  addLegend(pal = pal_wealth, values = c(0, 100), title = "Wealth Accumulation Index", position = "bottomright")
+  addLegend(pal = pal_wealth, values = c(0, 100), title = "Wealth Accumulation Index", position = "bottomright") |>
+  onRender(search_js)
 about_panel <- build_about_panel()
 
 # 8. Construct a Bootstrap layout with custom JS to fix tab-switching rendering bugs
@@ -125,11 +225,14 @@ dashboard_html <- tags$html(
     tags$link(rel = "stylesheet", href = "https://stackpath.bootstrapcdn.com/bootstrap/4.5.2/css/bootstrap.min.css"),
     tags$script(src = "https://code.jquery.com/jquery-3.5.1.slim.min.js"),
     tags$script(src = "https://cdn.jsdelivr.net/npm/bootstrap@4.5.2/dist/js/bootstrap.bundle.min.js"),
+    tags$script(src = "https://unpkg.com/@turf/turf@6/turf.min.js"),
     tags$style(HTML("
       body, html { height: 100%; margin: 0; padding: 0; }
       .tab-content, .tab-pane { height: calc(100vh - 50px); width: 100%; }
       .leaflet-container { height: 100% !important; width: 100% !important; }
       #about-panel { height: calc(100vh - 50px); overflow-y: auto; }
+      .search-tooltip { z-index: 10000 !important; background: white !important; }
+      .leaflet-control-search { z-index: 10000 !important; }
     ")),
     tags$script(HTML("
       $(document).ready(function(){

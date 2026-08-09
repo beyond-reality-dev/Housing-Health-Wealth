@@ -1,6 +1,6 @@
 # --- Housing Stability Index Calculation ---
 # The Housing Stability Index is calculated as a weighted average of three sub-domains:
-# Household Strain Sub-domain: 50% cost-burden rate (-), 50% median tenure
+# Household Strain Sub-domain: 33% modereate cost-burden rate (-), 33% severe cost-burden rate (-), 33% median tenure
 # Overcrowding Sub-domain: 50% overcrowding rate (-), 50% severe overcrowding rate (-)
 # Market Distress Sub-domain: 33% vacancy rate (-), 33% NOI per 1000 owners (-), 33% severe cost-burden rate (-)
 # Note: The HSI score is a normalized score from 0 to 100 (and a z-score for benchmarking), where higher scores indicate better housing stability. The sub-domain scores are averaged to create the overall HSI score.
