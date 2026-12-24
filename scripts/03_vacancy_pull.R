@@ -25,7 +25,7 @@ vacancy_data <- map_dfr(vacancy_files, function(file) {
 }) |>
   filter(str_starts(GEOID, "24"))
 
-# 3. Crosswalk years 2010-2023 from 2010 GEOIDs to 2020 GEOIDs
+# 3. Crosswalk years 2015-2022 from 2010 GEOIDs to 2020 GEOIDs
 read_crosswalk <- function(path) {
   readxl::read_excel(path) |>
     mutate(
@@ -40,7 +40,6 @@ read_crosswalk <- function(path) {
 }
 
 # Map each year to its crosswalk file
-# 2019 crosswalk covers 2019-2023; each earlier year has its own
 crosswalk_lookup <- list(
   "2015" = read_crosswalk("../data/raw/vacancy/tract_crosswalk_2015.xlsx"),
   "2016" = read_crosswalk("../data/raw/vacancy/tract_crosswalk_2016.xlsx"),
@@ -49,16 +48,19 @@ crosswalk_lookup <- list(
   "2019" = read_crosswalk("../data/raw/vacancy/tract_crosswalk_2019.xlsx"),
   "2020" = read_crosswalk("../data/raw/vacancy/tract_crosswalk_2019.xlsx"),
   "2021" = read_crosswalk("../data/raw/vacancy/tract_crosswalk_2019.xlsx"),
-  "2022" = read_crosswalk("../data/raw/vacancy/tract_crosswalk_2019.xlsx"),
-  "2023" = read_crosswalk("../data/raw/vacancy/tract_crosswalk_2019.xlsx")
+  "2022" = read_crosswalk("../data/raw/vacancy/tract_crosswalk_2019.xlsx")
 )
 
-# Apply the correct crosswalk for each year, post-2023 passes through unchanged
+# Apply the correct crosswalk for each year; 2023+ passes through unchanged
 apply_crosswalk <- function(data, yr) {
-  if (yr > 2023) {
+  if (yr >= 2023) {
     return(data |> mutate(weight = 1))
   }
   crosswalk <- crosswalk_lookup[[as.character(yr)]]
+  if (is.null(crosswalk)) {
+    stop("No 2010 -> 2020 tract crosswalk for USPS year ", yr,
+         "; add a tract_crosswalk_", yr, ".xlsx entry to crosswalk_lookup")
+  }
   data |>
     left_join(crosswalk, by = c("GEOID" = "GEOID_2010"), relationship = "many-to-many") |>
     mutate(
@@ -126,7 +128,11 @@ vacancy_data <- vacancy_data |>
   ) |>
   select(GEOID, year, vacancy_rate)
 
-# 6. Save cleaned vacancy panel
+# 6. Keep only years with ACS data
+vacancy_data <- vacancy_data |>
+  filter(year <= max(acs_data$year))
+
+# 7. Save cleaned vacancy panel
 output_file <- "../data/clean/vacancy_data.csv"
 dir.create(dirname(output_file), recursive = TRUE, showWarnings = FALSE)
 if (file.exists(output_file)) {
