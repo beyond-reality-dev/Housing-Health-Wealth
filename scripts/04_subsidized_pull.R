@@ -78,6 +78,77 @@ nhpd_annual_panel <- nhpd_annual_panel |>
   ) |>
   select(GEOID, year, total_subsidized_units, pct_subsidized_units)
 
+# 2. Load the Maryland Tract Relationship Data and identify stable pre-2020 tracts
+url <- "https://www2.census.gov/geo/docs/maps-data/data/rel2020/tract/tab20_tract20_tract10_st24.txt"
+dest <- "../data/raw/md_tract_relationship.txt"
+if (!file.exists(dest)) download.file(url, dest)
+rel <- read_delim(dest, delim = "|", col_types = cols(.default = "c"))
+
+rel <- rel %>%
+  mutate(across(starts_with("AREALAND"), as.numeric),
+         # Share of the 2020 tract's area that came from this 2010 tract
+         pct_of_2020 = AREALAND_PART / AREALAND_TRACT_20,
+         # Share of the 2010 tract's area that went into this 2020 tract
+         pct_of_2010 = AREALAND_PART / AREALAND_TRACT_10)
+
+n_sources <- rel %>% count(GEOID_TRACT_20, name = "n_2010_sources")
+n_targets <- rel %>% count(GEOID_TRACT_10, name = "n_2020_targets")
+
+rel <- rel %>%
+  left_join(n_sources, by = "GEOID_TRACT_20") %>%
+  left_join(n_targets, by = "GEOID_TRACT_10")
+
+stable_tracts <- rel %>%
+  filter(n_2010_sources == 1,
+         pct_of_2020 >= 0.99,
+         pct_of_2010 >= 0.99) %>%
+  distinct(GEOID_TRACT_20)
+
+all_tracts_classified <- rel %>%
+  group_by(GEOID_TRACT_20) %>%
+  mutate(n_records = n()) %>%
+  ungroup() %>%
+  mutate(
+    stability_class = case_when(
+      GEOID_TRACT_20 %in% stable_tracts$GEOID_TRACT_20 ~ "Stable",
+      n_records == 1 & pct_of_2020 >= 0.99 & pct_of_2010 >= 0.99 ~ "Minor boundary change",
+      n_records > 1  & n_2010_sources > 1 & n_2020_targets == 1  ~ "Merge (many-to-one)",
+      n_records > 1  & n_2010_sources == 1 & n_2020_targets > 1  ~ "Split (one-to-many)",
+      TRUE                                                        ~ "Complex change"
+    )
+  ) %>%
+  distinct(GEOID_TRACT_20, stability_class)
+
+  # Identify switcher tracts: those whose subsidized unit count changed from the prior year, within the case study panel (2018-2022)
+switchers <- nhpd_annual_panel |>
+  filter(year %in% 2017:2022) |>  # include 2017 to compute the 2018 delta
+  arrange(GEOID, year) |>
+  group_by(GEOID) |>
+  mutate(dose_change = total_subsidized_units - lag(total_subsidized_units)) |>
+  ungroup() |>
+  filter(year %in% 2018:2022, dose_change != 0) |>
+  distinct(GEOID) |>
+  pull(GEOID)
+
+# Join against your tract stability classification
+switcher_stability <- all_tracts_classified |>
+  mutate(is_switcher = GEOID_TRACT_20 %in% switchers) |>
+  count(is_switcher, stability_class) |>
+  group_by(is_switcher) |>
+  mutate(pct = n / sum(n) * 100)
+
+print(switcher_stability)
+
+switcher_stability_wide <- switcher_stability |>
+  select(is_switcher, stability_class, n) |>
+  pivot_wider(names_from = stability_class, values_from = n, values_fill = 0)
+
+contingency_table <- as.matrix(switcher_stability_wide[,-1])
+rownames(contingency_table) <- switcher_stability_wide$is_switcher
+
+print(contingency_table)
+chisq.test(contingency_table)
+
 # 5. Save the resulting panel dataset
 output_file <- "../data/clean/subsidized_data.csv"
 dir.create(dirname(output_file), recursive = TRUE, showWarnings = FALSE)
