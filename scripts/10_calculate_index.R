@@ -1,9 +1,12 @@
 # --- Housing Stability Index Calculation ---
-# The Housing Stability Index is calculated as a weighted average of three sub-domains:
-# Household Strain Sub-domain: 33% modereate cost-burden rate (-), 33% severe cost-burden rate (-), 33% median tenure
-# Overcrowding Sub-domain: 50% overcrowding rate (-), 50% severe overcrowding rate (-)
-# Market Distress Sub-domain: 33% vacancy rate (-), 33% NOI per 1000 owners (-), 33% severe cost-burden rate (-)
-# Note: The HSI score is a normalized score from 0 to 100 (and a z-score for benchmarking), where higher scores indicate better housing stability. The sub-domain scores are averaged to create the overall HSI score.
+# Each input is winsorized at the 1st/99th percentiles and converted to a z-score within
+# year, signed so that higher = more stable. The HSI uses hierarchical equal weighting: each
+# sub-domain is the mean of its inputs and the HSI is the mean of the three sub-domains.
+# Household Strain Sub-domain: moderate cost-burden rate (-), severe cost-burden rate (-), median tenure (+)
+# Overcrowding Sub-domain: overcrowding rate (-), severe overcrowding rate (-)
+# Market Distress Sub-domain: vacancy rate (-), foreclosure notices per 1,000 mortgaged owners (-)
+# Tracts missing 3 or more of the 7 inputs are set to NA.
+# Outputs: hsi_score (raw composite), hsi_z (within-year z-score), hsi_percentile, idx_hsi_score (0-100).
 #
 # --- Health Outcomes Index Calculation ---
 # The health outcomes index is calculated as the average of five percentile ranks: 
@@ -18,12 +21,15 @@
 # 0 points: Stable | 1 point: Low | 2 points: Moderate | 3 points: Severe
 #
 # --- Wealth Accumulation Index Calculation ---
-# The wealth Accumulation Index is calculated as a weighted average of three sub-domains:
-# Economic Stability Sub-domain: 25% homeownership rate (+), 25% median household income (+), 
-#                                25% poverty rate (-), 25% unemployment rate (-)
-# Home Assets Sub-domain: 50% median home price (+), 50% appreciation rate (+)
-# Capital Access Sub-domain: 50% small business loan rate (+), 50% small business loan amount per household (+)
-# Note: The WAI score is a normalized score from 0 to 100 (and a z-score for benchmarking), where higher scores indicate better wealth accumulation.
+# Inputs are winsorized at the 1st/99th percentiles and z-scored within year. The WAI uses
+# hierarchical equal weighting: each sub-domain is the mean of its available inputs and the
+# WAI is the mean of the available sub-domains (1/3 each, reweighted if one is missing).
+# Economic Stability Sub-domain: homeownership rate (+), median household income (+),
+#                                poverty rate (-), unemployment rate (-)
+# Home Assets Sub-domain: median home price (+), appreciation rate (+)
+# Capital Access Sub-domain: small business loan rate (+), small business loan amount per household (+)
+# At least two of the three sub-domains must be present, otherwise the WAI is NA.
+# Outputs: wealth_score (raw composite), wealth_z (within-year z-score), wealth_percentile, idx_wealth_score (0-100).
 
 # Load necessary libraries
 library(tidyverse)
@@ -97,9 +103,9 @@ hsi_data <- merged_data |>
   # STEP B: Switch to rowwise() for horizontal tract-level math
   rowwise() |>
   mutate(
-    # 1. Count how many of the 7 unique metrics are missing for this specific tract
-    missing_count = sum(is.na(c(z_cost_burden, z_sev_cost_burden, z_noi, 
-                                z_tenure, z_vacancy, z_overcrowded, z_sev_overcrowded))),
+    # 1. Count how many of the 7 HSI inputs are missing for this specific tract
+    missing_count = sum(is.na(c(z_cost_burden, z_sev_cost_burden,
+                                z_noi, z_tenure, z_vacancy, z_overcrowded, z_sev_overcrowded))),
     
     # 2. Calculate the sub-domain scores by averaging the relevant indices
     score_household_strain = mean(c(
@@ -137,6 +143,7 @@ hsi_data <- merged_data |>
   # STEP C: Calculate the Z-Score relative to the year, strictly on the surviving tracts
   group_by(year) |>
   mutate(
+    hsi_z          = z_score(hsi_score, "positive"),
     hsi_percentile = percent_rank(hsi_score) * 100,
     idx_hsi_score  = scale_0_100(hsi_score, "positive")
   ) |>
@@ -146,8 +153,8 @@ hsi_data <- merged_data |>
   select(-raw_hsi_score, -missing_count)
 
 # STEP D: Compute the PCA loadings for the 2022 base year to validate the HSI sub-domains
-pca_vars <- c("z_cost_burden", "z_sev_cost_burden", "z_noi", 
-              "z_tenure", "z_vacancy", "z_overcrowded", "z_sev_overcrowded")
+pca_vars <- c("z_cost_burden", "z_sev_cost_burden",
+              "z_tenure", "z_vacancy", "z_noi", "z_overcrowded", "z_sev_overcrowded")
 data_2022 <- hsi_data |>
   filter(year == 2022) |>
   drop_na(all_of(pca_vars))
@@ -225,42 +232,42 @@ wealth_data <- merged_data |>
   # STEP B: Switch to rowwise() for horizontal tract-level math
   rowwise() |>
   mutate(
-    # 1. Missingness count across the 9 core variables
-    missing_count = sum(is.na(c(z_pct_homeownership, z_median_income, z_percent_poverty, z_percent_unemployed, 
-                                z_small_business_loan_rate, z_small_business_loan_amount_per_household, 
-                                z_median_home_price, z_appreciation_rate))),
-    
-    # 2. Calculate Sub-domain scores
+    # 1. Sub-domain scores: equally weighted means of the available inputs
     score_stability = mean(c(z_pct_homeownership, z_median_income, z_percent_poverty, z_percent_unemployed), na.rm = TRUE),
     score_assets    = mean(c(z_median_home_price, z_appreciation_rate), na.rm = TRUE),
     score_capital   = mean(c(z_small_business_loan_rate, z_small_business_loan_amount_per_household), na.rm = TRUE),
+    n_subdomains    = sum(!is.na(c(score_stability, score_assets, score_capital))),
 
-    # 3. Calculate preliminary overall score (based on PCA loadings and weights)
-    raw_wealth_score = 0.5 * score_stability + 0.25 * score_assets + 0.25 * score_capital,
+    # 2. Overall score: equal weights (1/3) across the available sub-domains,
+    #    reweighted to the sub-domains present when one is missing
+    raw_wealth_score = mean(c(score_stability, score_assets, score_capital), na.rm = TRUE),
 
-    # 4. Enforce missingness threshold (e.g., NA if missing 4 or more)
-    wealth_score = case_when(
-      missing_count >= 4 ~ NA_real_,
-      is.nan(raw_wealth_score) ~ NA_real_,
-      TRUE ~ raw_wealth_score
-    )
+    # 3. Require at least two of the three sub-domains
+    wealth_score = if_else(n_subdomains >= 2, raw_wealth_score, NA_real_)
   ) |>
   ungroup() |>
 
   # STEP C: Calculate the final relative Z-Score and Percentile by year
   group_by(year) |>
   mutate(
+    wealth_z          = z_score(wealth_score, "positive"),
     wealth_percentile = percent_rank(wealth_score) * 100,
     idx_wealth_score  = scale_0_100(wealth_score, "positive")
   ) |>
   ungroup() |>
   
-  select(-raw_wealth_score, -missing_count)
+  select(-raw_wealth_score, -n_subdomains)
 
 # STEP D: Compute the PCA loadings for the 2022 base year to validate the WAI sub-domains
-pca_vars <- c("z_pct_homeownership", "z_median_income", "z_percent_poverty", "z_percent_unemployed", 
-              "z_small_business_loan_rate", "z_small_business_loan_amount_per_household", 
-              "z_median_home_price", "z_appreciation_rate")
+pca_vars <- c(
+  "z_pct_homeownership",
+  "z_median_income",
+  "z_percent_poverty",
+  "z_percent_unemployed", 
+  "z_small_business_loan_rate", "z_small_business_loan_amount_per_household", 
+  "z_median_home_price",
+  "z_appreciation_rate"
+  )
 data_2022 <- wealth_data |>
   filter(year == 2022) |>
   drop_na(all_of(pca_vars))
@@ -271,7 +278,7 @@ print(loadings)
 
 
 hsi_data <- hsi_data |>
-  left_join(wealth_data |> select(GEOID, year, wealth_score, idx_wealth_score, wealth_percentile), by = c("GEOID", "year"))
+  left_join(wealth_data |> select(GEOID, year, wealth_score, wealth_z, idx_wealth_score, wealth_percentile), by = c("GEOID", "year"))
 
 # 6. Save the final HSI dataset to a CSV file
 output_file <- "../data/clean/hsi_data.csv"

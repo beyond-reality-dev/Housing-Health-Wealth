@@ -21,7 +21,7 @@ clean_noi_data <- raw_noi_data |>
   ) |>
   select(GEOID, year, total_noi)
 
-# 4. Read ACS mortgaged-owner counts for proportional allocation
+# 4. Read ACS mortgaged-owner counts (B25081_002) for proportional allocation and as the denominator of the foreclosure rate
 acs_data <- read_csv("../data/clean/acs_data.csv", show_col_types = FALSE) |>
   mutate(GEOID = as.character(GEOID))
 
@@ -63,7 +63,9 @@ noi_weighted <- clean_noi_data |>
       ~ pmin(suppressed_noi_allocation, 9),
       TRUE ~ NA_real_
     ),
-    noi_per_1000_owners = (final_imputed_noi / total_owners_m) * 1000
+    noi_per_1000_owners = if_else(total_owners_m > 0,
+                                  (final_imputed_noi / total_owners_m) * 1000,
+                                  NA_real_)
   ) |>
   ungroup() |>
   select(

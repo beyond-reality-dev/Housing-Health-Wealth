@@ -32,8 +32,10 @@ fields <- c(
   "sales_segment_2_how_conveyed_ind_sdat_field_107",
   "sales_segment_3_transfer_date_yyyy_mm_dd_sdat_field_129",
   "sales_segment_3_consideration_sdat_field_130",
-  "sales_segment_3_how_conveyed_ind_sdat_field_127"
+  "sales_segment_3_how_conveyed_ind_sdat_field_127",
+  "land_use_code_mdp_field_lu_desclu_sdat_field_50"
 )
+residential_land_uses <- c("Residential (R)", "Residential Condominium (U)", "Town House (TH)")
 
 # 2. Fetch MD SDAT property data for each year and cache it
 fetch_mdp_paginated <- function(base_url, fields = NULL, page_size = 1000, clear_cache = FALSE,
@@ -117,17 +119,19 @@ mdp <- fetch_mdp_paginated(
   fields = fields,
   page_size = 10000,
   clear_cache = FALSE,
-  cache_file = file.path(cache_dir, "mdp_raw.rds")
+  cache_file = file.path(cache_dir, "mdp_raw_landuse.rds")
 )
 
 message("Pulled ", nrow(mdp), " parcel records")
  
 # Shorten column names for workability
+mdp <- mdp[, fields]
 names(mdp) <- c(
   "account_id", "longitude", "latitude",
   "sale1_date", "sale1_price", "sale1_conveyed",
   "sale2_date", "sale2_price", "sale2_conveyed",
-  "sale3_date", "sale3_price", "sale3_conveyed"
+  "sale3_date", "sale3_price", "sale3_conveyed",
+  "land_use"
 )
 
 # 4. Reshape records to long format for sales segments
@@ -137,15 +141,15 @@ parse_mdp_date <- function(x) {
 }
  
 sales_long <- bind_rows(
-  mdp |> transmute(account_id, longitude, latitude,
+  mdp |> transmute(account_id, longitude, latitude, land_use,
                      sale_date = parse_mdp_date(sale1_date),
                      sale_price = as.numeric(sale1_price),
                      how_conveyed = sale1_conveyed),
-  mdp |> transmute(account_id, longitude, latitude,
+  mdp |> transmute(account_id, longitude, latitude, land_use,
                      sale_date = parse_mdp_date(sale2_date),
                      sale_price = as.numeric(sale2_price),
                      how_conveyed = sale2_conveyed),
-  mdp |> transmute(account_id, longitude, latitude,
+  mdp |> transmute(account_id, longitude, latitude, land_use,
                      sale_date = parse_mdp_date(sale3_date),
                      sale_price = as.numeric(sale3_price),
                      how_conveyed = sale3_conveyed)
@@ -162,15 +166,16 @@ sales_filtered <- sales_long |>
     sale_year %in% years,
     !is.na(how_conveyed),
     how_conveyed_clean != "no data",
-    !grepl("non-arms-length|non arms length|non-arm's-length", how_conveyed_clean)
+    !grepl("non-arms-length|non arms length|non-arm's-length", how_conveyed_clean),
+    land_use %in% residential_land_uses
   )
- 
+
 geocode_pct <- mean(!is.na(sales_filtered$latitude) & !is.na(sales_filtered$longitude))
 message(sprintf("Geocoding coverage: %.1f%% of filtered sales have lat/long", geocode_pct * 100))
  
 excluded_n <- nrow(sales_long |> filter(!is.na(sale_date), !is.na(sale_price), sale_price > 0)) -
               nrow(sales_filtered)
-message(excluded_n, " sales excluded as 'No Data' or non-arm's-length conveyance")
+message(excluded_n, " sales excluded as 'No Data', non-arm's-length conveyance or non-residential land use")
 message("Remaining ", nrow(sales_filtered), " sales after filtering for valid sales and target years")
 
 # 6. Geocode sales to census tracts using tigris
@@ -198,10 +203,14 @@ median_price_by_tract_year <- sales_tract |>
   summarise(median_price = median(sale_price, na.rm = TRUE),
             n_sales = n(),
             .groups = "drop") |>
-  mutate(reliable = n_sales >= min_sales_per_year) |>
+  # Suppress tract-years with too few sales
+  filter(n_sales >= min_sales_per_year) |>
   arrange(GEOID, sale_year) |>
   group_by(GEOID) |>
-  mutate(appreciation = (median_price / lag(median_price)) - 1) |>
+  # Appreciation only between consecutive years
+  mutate(appreciation = if_else(sale_year - lag(sale_year) == 1,
+                                (median_price / lag(median_price)) - 1,
+                                NA_real_)) |>
   ungroup() |>
   select(GEOID, year = sale_year, median_sale_price = median_price, appreciation_rate = appreciation)
 
