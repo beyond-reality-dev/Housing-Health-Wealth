@@ -33,46 +33,9 @@ for (year in target_years) {
 }
 file.remove(list.files("../data/raw/lending", pattern = "cra_data_", full.names = TRUE, recursive = TRUE))
 
-# 3. Load the Maryland Tract Relationship Data and identify stable pre-2020 tracts
-url <- "https://www2.census.gov/geo/docs/maps-data/data/rel2020/tract/tab20_tract20_tract10_st24.txt"
-dest <- "../data/raw/md_tract_relationship.txt"
-if (!file.exists(dest)) download.file(url, dest)
-rel <- read_delim(dest, delim = "|", col_types = cols(.default = "c"))
-
-rel <- rel %>%
-  mutate(across(starts_with("AREALAND"), as.numeric),
-         # Share of the 2020 tract's area that came from this 2010 tract
-         pct_of_2020 = AREALAND_PART / AREALAND_TRACT_20,
-         # Share of the 2010 tract's area that went into this 2020 tract
-         pct_of_2010 = AREALAND_PART / AREALAND_TRACT_10)
-
-n_sources <- rel %>% count(GEOID_TRACT_20, name = "n_2010_sources")
-n_targets <- rel %>% count(GEOID_TRACT_10, name = "n_2020_targets")
-
-rel <- rel %>%
-  left_join(n_sources, by = "GEOID_TRACT_20") %>%
-  left_join(n_targets, by = "GEOID_TRACT_10")
-
-stable_tracts <- rel %>%
-  filter(n_2010_sources == 1,
-         pct_of_2020 >= 0.99,
-         pct_of_2010 >= 0.99) %>%
-  distinct(GEOID_TRACT_20)
-
-all_tracts_classified <- rel %>%
-  group_by(GEOID_TRACT_20) %>%
-  mutate(n_records = n()) %>%
-  ungroup() %>%
-  mutate(
-    stability_class = case_when(
-      GEOID_TRACT_20 %in% stable_tracts$GEOID_TRACT_20 ~ "Stable",
-      n_records == 1 & (pct_of_2020 <= 0.99 | pct_of_2010 <= 0.99) ~ "Minor boundary change",
-      n_records > 1  & n_2010_sources > 1 & n_2020_targets == 1     ~ "Merge (many-to-one)",
-      n_records > 1  & n_2010_sources == 1 & n_2020_targets > 1     ~ "Split (one-to-many)",
-      TRUE                                                            ~ "Complex change"
-    )
-  ) %>%
-  distinct(GEOID_TRACT_20, stability_class)
+# 3. Load the household-weighted 2010 -> 2020 tract crosswalk built by 01_acs_pull.R
+xwalk <- read_csv("../data/clean/tract_crosswalk_2010_2020_hh.csv",
+                  col_types = cols(GEOID_TRACT_10 = "c", GEOID_TRACT_20 = "c", w = "d"))
 
 # 3. Combine all years of HMDA and CRA data and crosswalk pre-2022 tracts to 2020 boundaries
 hmda_raw <- target_years |>
@@ -107,31 +70,12 @@ cra_raw <- target_years |>
   select(year, state_code, GEOID, num_sbl, total_sbl) |>
   filter(state_code == "24")
 
-eligible_2020_hmda <- all_tracts_classified |>
-  filter(stability_class %in% c("Stable", "Minor boundary change", "Merge (many-to-one)"))
-
-merge_source_counts_hmda <- rel |>
-  inner_join(
-    eligible_2020_hmda |> filter(stability_class == "Merge (many-to-one)"),
-    by = "GEOID_TRACT_20"
-  ) |>
-  count(GEOID_TRACT_20, name = "n_sources")
-
-eligible_2020_hmda <- eligible_2020_hmda |>
-  left_join(merge_source_counts_hmda, by = "GEOID_TRACT_20") |>
-  mutate(n_sources = replace_na(n_sources, 1)) |>
-  filter(!(stability_class == "Merge (many-to-one)" & n_sources > 2))
-
-xwalk <- rel |>
-  inner_join(eligible_2020_hmda, by = "GEOID_TRACT_20") |>
-  distinct(GEOID_TRACT_10, GEOID_TRACT_20)
-
 crosswalk_to_2020 <- function(df, pre_year = 2022) {
   bind_rows(
-    df |> filter(year >= pre_year),
+    df |> filter(year >= pre_year) |> mutate(w = 1),
     df |>
       filter(year < pre_year) |>
-      inner_join(xwalk, by = c("GEOID" = "GEOID_TRACT_10")) |>
+      inner_join(xwalk, by = c("GEOID" = "GEOID_TRACT_10"), relationship = "many-to-many") |>
       mutate(GEOID = GEOID_TRACT_20) |>
       select(-GEOID_TRACT_20)
   )
@@ -139,6 +83,15 @@ crosswalk_to_2020 <- function(df, pre_year = 2022) {
 
 hmda_data <- crosswalk_to_2020(hmda_raw)
 cra_data <- crosswalk_to_2020(cra_raw)
+
+weighted_median <- function(x, w) {
+  ok <- !is.na(x) & !is.na(w) & w > 0
+  if (!any(ok)) return(NA_real_)
+  x <- x[ok]; w <- w[ok]
+  if (all(w == 1)) return(median(x))
+  o <- order(x)
+  x[o][which(cumsum(w[o]) >= sum(w) / 2)[1]]
+}
 
 # 4. Calculate the mortgage origination rate, mortgage denial rate, and refinance denial rate for each tract and year
 acs_data <- read_csv("../data/clean/acs_data.csv", show_col_types = FALSE)
@@ -155,13 +108,15 @@ hmda <- hmda_data |>
   group_by(year, GEOID) |> 
   mutate(loan_to_value_ratio = as.numeric(loan_to_value_ratio)) |>
   summarise(
-    home_purchase_loans  = sum(loan_purpose == 1, na.rm = TRUE),
-    loan_totals          = sum(loan_amount, na.rm = TRUE),
-    refinance_loans      = sum(loan_purpose == 31, na.rm = TRUE),
-    purchase_denials     = sum(loan_purpose == 1 & action_taken == 3, na.rm = TRUE),
-    refinance_denials    = sum(loan_purpose == 31 & action_taken == 3, na.rm = TRUE),
-    originated_loans     = sum(loan_purpose == 1 & action_taken == 1, na.rm = TRUE),
-    median_loan_to_value = median(loan_to_value_ratio[loan_purpose == 1 & action_taken == 1], na.rm = TRUE),
+    home_purchase_loans  = sum(w * (loan_purpose == 1), na.rm = TRUE),
+    loan_totals          = sum(w * loan_amount, na.rm = TRUE),
+    refinance_loans      = sum(w * (loan_purpose == 31), na.rm = TRUE),
+    purchase_denials     = sum(w * (loan_purpose == 1 & action_taken == 3), na.rm = TRUE),
+    refinance_denials    = sum(w * (loan_purpose == 31 & action_taken == 3), na.rm = TRUE),
+    originated_loans     = sum(w * (loan_purpose == 1 & action_taken == 1), na.rm = TRUE),
+    median_loan_to_value = weighted_median(
+      loan_to_value_ratio[loan_purpose == 1 & action_taken == 1],
+      w[loan_purpose == 1 & action_taken == 1]),
     .groups = "drop"
   ) |> 
   right_join(acs_data, by = c("GEOID", "year")) |>
@@ -182,8 +137,8 @@ hmda <- hmda_data |>
 cra <- cra_data |>
   group_by(year, GEOID) |> 
   summarise(
-    small_business_loans       = sum(num_sbl, na.rm = TRUE),
-    small_business_loans_total = sum(total_sbl, na.rm = TRUE),
+    small_business_loans       = sum(w * num_sbl, na.rm = TRUE),
+    small_business_loans_total = sum(w * total_sbl, na.rm = TRUE),
     .groups = "drop"
   ) |> 
   right_join(acs_data, by = c("GEOID", "year")) |> 

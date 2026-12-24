@@ -2,11 +2,12 @@
 library(tidyverse)
 library(tidycensus)
 
-# 1. Get and set the Census API Key from the census.key file
-CENSUS_API_KEY <- readLines("../census.key")
-census_api_key(CENSUS_API_KEY, install = TRUE, overwrite = TRUE)
+# 1. Set the Census API key for this session only. Use the CENSUS_API_KEY environment variable if it is set, otherwise read the census.key file.
+CENSUS_API_KEY <- Sys.getenv("CENSUS_API_KEY")
+if (CENSUS_API_KEY == "") CENSUS_API_KEY <- readLines("../census.key", warn = FALSE)[1]
+census_api_key(CENSUS_API_KEY, install = FALSE)
 
-# 2. Load the Maryland Tract Relationship Data and identify stable pre-2020 tracts
+# 2. Load the Maryland tract relationship data and build the 2010 -> 2020 crosswalk
 url <- "https://www2.census.gov/geo/docs/maps-data/data/rel2020/tract/tab20_tract20_tract10_st24.txt"
 dest <- "../data/raw/md_tract_relationship.txt"
 if (!file.exists(dest)) download.file(url, dest)
@@ -19,33 +20,37 @@ rel <- rel %>%
          # Share of the 2010 tract's area that went into this 2020 tract
          pct_of_2010 = AREALAND_PART / AREALAND_TRACT_10)
 
-n_sources <- rel %>% count(GEOID_TRACT_20, name = "n_2010_sources")
-n_targets <- rel %>% count(GEOID_TRACT_10, name = "n_2020_targets")
+all_2020_tracts <- unique(rel$GEOID_TRACT_20)
 
-rel <- rel %>%
-  left_join(n_sources, by = "GEOID_TRACT_20") %>%
-  left_join(n_targets, by = "GEOID_TRACT_10")
+bg_hh_2010 <- get_decennial(geography = "block group", state = "MD", year = 2010,
+                            variables = c(hh = "H003002"), sumfile = "sf1",
+                            output = "wide") |>
+  transmute(bg2010ge = GEOID, hh2010 = hh)
 
-stable_tracts <- rel %>%
-  filter(n_2010_sources == 1,
-         pct_of_2020 >= 0.99,
-         pct_of_2010 >= 0.99) %>%
-  distinct(GEOID_TRACT_20)
+xwalk_hh <- read_csv("../data/raw/nhgis_bg2010_tr2020_24.csv",
+                     col_types = cols(.default = "c")) |>
+  mutate(wt_hh    = as.numeric(wt_hh),
+         bg2010ge = str_pad(bg2010ge, 12, pad = "0"),
+         tr2020ge = str_pad(tr2020ge, 11, pad = "0")) |>
+  left_join(bg_hh_2010, by = "bg2010ge") |>
+  mutate(hh_part = coalesce(hh2010, 0) * wt_hh) |>
+  group_by(GEOID_TRACT_10 = substr(bg2010ge, 1, 11), GEOID_TRACT_20 = tr2020ge) |>
+  summarize(hh_part = sum(hh_part), .groups = "drop") |>
+  group_by(GEOID_TRACT_10) |>
+  mutate(w = if (sum(hh_part) > 0) hh_part / sum(hh_part) else NA_real_) |>
+  ungroup() |>
+  filter(!is.na(w), w > 0)
 
-all_tracts_classified <- rel %>%
-  group_by(GEOID_TRACT_20) %>%
-  mutate(n_records = n()) %>%
-  ungroup() %>%
-  mutate(
-    stability_class = case_when(
-      GEOID_TRACT_20 %in% stable_tracts$GEOID_TRACT_20 ~ "Stable",
-      n_records == 1 & (pct_of_2020 <= 0.99 | pct_of_2010 <= 0.99) ~ "Minor boundary change",
-      n_records > 1  & n_2010_sources > 1 & n_2020_targets == 1     ~ "Merge (many-to-one)",
-      n_records > 1  & n_2010_sources == 1 & n_2020_targets > 1     ~ "Split (one-to-many)",
-      TRUE                                                            ~ "Complex change"
-    )
-  ) %>%
-  distinct(GEOID_TRACT_20, stability_class)
+xwalk_quality <- xwalk_hh |>
+  group_by(GEOID = GEOID_TRACT_20) |>
+  summarize(n_2010_sources = n(),
+            dominant_source_share = if (sum(hh_part) > 0) max(hh_part) / sum(hh_part) else NA_real_,
+            .groups = "drop")
+print(summary(xwalk_quality$dominant_source_share))
+write_csv(xwalk_quality, "../data/clean/acs_crosswalk_quality.csv")
+# Saved for 07_lending_pull.R, which crosswalks pre-2022 HMDA/CRA data the same way
+write_csv(xwalk_hh |> select(GEOID_TRACT_10, GEOID_TRACT_20, w),
+          "../data/clean/tract_crosswalk_2010_2020_hh.csv")
 
 # 3. Define the variables to pull from the ACS
 years <- 2010:2024
@@ -54,7 +59,7 @@ years <- 2010:2024
 vars_base <- c(
   # Denominators
   total_pop          = "B01003_001", total_households   = "B25003_001",
-  total_owners_m     = "B25081_001", total_owners_nm    = "B25081_008",
+  total_owners       = "B25081_001", total_owners_m     = "B25081_002",
   total_renters      = "B25003_003", vacant_count       = "B25004_001",
   vacant_seasonal    = "B25004_006", total_bldgs        = "B25024_001",
   
@@ -92,6 +97,7 @@ vars_base <- c(
   american_indian    = "B02001_004", asian              = "B02001_005",
   native_hawaiian    = "B02001_006", other_race         = "B02001_007",
   mixed_race         = "B02001_008", hispanic           = "B03003_003",
+  race_eth_total     = "B03002_001", nh_white           = "B03002_003",
   total_educated     = "B15002_001", m_bachelor_degree  = "B15002_015", 
   m_masters_degree   = "B15002_016", m_professional     = "B15002_017", 
   m_doctorate        = "B15002_018", f_bachelor_degree  = "B15002_032",
@@ -100,12 +106,15 @@ vars_base <- c(
 )
 
 vars_health <- c(
-  pop_under_19       = "B27010_002", pop_65_and_over    = "B27010_051",
-  uninsured_under_34 = "B27010_033", uninsured_under_65 = "B27010_050"
+  pop_under_19       = "B27010_002", pop_19_34          = "B27010_018",
+  pop_35_64          = "B27010_034", pop_65_and_over    = "B27010_051",
+  uninsured_under_19 = "B27010_017", uninsured_19_34    = "B27010_033",
+  uninsured_35_64    = "B27010_050"
 )
 
 vars_wealth <- c(
   median_hh_income   = "B19013_001", poverty_total      = "B17001_002",
+  poverty_universe   = "B17001_001",
   labor_force_total  = "B23025_003", unemployed         = "B23025_005"
 )
 
@@ -166,7 +175,7 @@ calc_interpolated_median <- function(counts, bounds_df) {
 }
 
 # 5. Pull and process ACS data for each year, applying stability tract logic
-pull_acs_data <- function(year, stab) {
+pull_acs_data <- function(year) {
   message(paste("Pulling data for year:", year))
   
   if (year >= 2020) {
@@ -185,32 +194,7 @@ pull_acs_data <- function(year, stab) {
     )
   }
   
-  # Pre-2020: Pull at the 2010 tract level, then map to 2020 geographies
-  # Identify 2010 GEOIDs belonging to stable, minor, or merge-eligible 2020 tracts
-  eligible_2020 <- stab |>
-    filter(stability_class %in% c("Stable", "Minor boundary change", "Merge (many-to-one)"))
-  
-  eligible_rel <- rel |>
-    inner_join(eligible_2020, by = "GEOID_TRACT_20")
-  
-  # Identify merges: 2020 tracts built from 2-3 source 2010 tracts
-  # (drop merges with too many sources as unreliable)
-  merge_source_counts <- eligible_rel |>
-    filter(stability_class == "Merge (many-to-one)") |>
-    count(GEOID_TRACT_20, name = "n_sources")
-  
-  eligible_2020 <- eligible_2020 |>
-    left_join(merge_source_counts, by = "GEOID_TRACT_20") |>
-    mutate(n_sources = replace_na(n_sources, 1)) |>
-    filter(!(stability_class == "Merge (many-to-one)" & n_sources > 2))
-  
-  # Refresh eligible_rel after filtering
-  eligible_rel <- rel |>
-    inner_join(eligible_2020, by = "GEOID_TRACT_20")
-  
-  needed_2010_tracts <- unique(eligible_rel$GEOID_TRACT_10)
-  
-  # Pull ACS data at the 2010 tract level for the eligible set
+  # Pre-2020: Pull every 2010 tract, then allocate to 2020 tracts with the household weights
   raw_tr <- get_acs(
     geography = "tract", state = "MD", year = year,
     # If the year is 2014 or later, use the 2014-2019 bin definitions
@@ -222,55 +206,30 @@ pull_acs_data <- function(year, stab) {
     },
     output = "wide", show_call = FALSE
   ) |>
-    filter(GEOID %in% needed_2010_tracts)
-  
-  # Stable & Minor: 2010 GEOID maps 1-to-1 onto a 2020 GEOID
-  stable_minor_geoids <- eligible_rel |>
-    filter(stability_class %in% c("Stable", "Minor boundary change")) |>
-    distinct(GEOID_TRACT_10, GEOID_TRACT_20)
-  
-  stable_minor <- raw_tr |>
-    inner_join(stable_minor_geoids, by = c("GEOID" = "GEOID_TRACT_10")) |>
-    mutate(GEOID = GEOID_TRACT_20) |>
-    select(-GEOID_TRACT_20)
-  
-  # Merges: sum counts across the constituent 2010 tracts
-  merge_xwalk <- eligible_rel |>
-    filter(stability_class == "Merge (many-to-one)") |>
-    distinct(GEOID_TRACT_10, GEOID_TRACT_20)
-  
-  # Count variables (ending in E) are summable; med_tenure needs a weighted average
-  merged <- raw_tr |>
-    inner_join(merge_xwalk, by = c("GEOID" = "GEOID_TRACT_10")) |>
-    mutate(
-      med_tenureE = if_else(med_tenureE < 1900, NA_real_, med_tenureE),
-      # Weight by total occupied housing units as a proxy for tenure denominator
-      tenure_weight     = total_householdsE,
-      weighted_tenure   = med_tenureE * tenure_weight,
-      valid_weight_tenure = if_else(!is.na(med_tenureE), tenure_weight, 0)
-    ) |>
+    select(GEOID, ends_with("E"), -NAME)
+
+  median_vars <- intersect(c("med_tenureE", "median_hh_incomeE"), names(raw_tr))
+  count_vars  <- setdiff(names(raw_tr), c("GEOID", median_vars))
+
+  wsum <- function(x, w) if (all(is.na(x))) NA_real_ else sum(x * w, na.rm = TRUE)
+  wmean <- function(x, w) {
+    ok <- !is.na(x) & !is.na(w) & w > 0
+    if (any(ok)) sum(x[ok] * w[ok]) / sum(w[ok]) else NA_real_
+  }
+
+  combined <- raw_tr |>
+    mutate(med_tenureE = if_else(med_tenureE < 1900, NA_real_, med_tenureE)) |>
+    inner_join(xwalk_hh |> select(GEOID_TRACT_10, GEOID_TRACT_20, w),
+               by = c("GEOID" = "GEOID_TRACT_10"), relationship = "one-to-many") |>
+    mutate(median_wt = w * total_householdsE) |>
     group_by(GEOID = GEOID_TRACT_20) |>
     summarise(
-      # Sum all count variables
-      across(
-        c(ends_with("E"), -NAME, -med_tenureE),
-        \(x) sum(x, na.rm = TRUE)
-      ),
-      # Weighted average for median tenure
-      sum_wt_tenure     = sum(valid_weight_tenure, na.rm = TRUE),
-      med_tenureE       = if_else(
-        sum_wt_tenure > 0,
-        sum(weighted_tenure, na.rm = TRUE) / sum_wt_tenure,
-        NA_real_
-      ),
+      across(all_of(count_vars), \(x) wsum(x, w)),
+      across(all_of(median_vars), \(x) wmean(x, median_wt)),
       .groups = "drop"
     ) |>
-    select(-sum_wt_tenure)
-  
-  # Combine stable/minor and merged
-  combined <- bind_rows(stable_minor, merged) |>
     mutate(
-      NAME = NA_character_,  # NAME is no longer meaningful post-merge
+      NAME = NA_character_,  # NAME is no longer meaningful after allocation
       year = year
     )
   
@@ -316,10 +275,8 @@ pull_acs_data <- function(year, stab) {
   
   return(combined)
 }
-raw_acs_data <- map_dfr(years, ~pull_acs_data(.x, all_tracts_classified)) |>
-  # Expand the dataset to include all combinations of 2020 tracts and years, 
-  # automatically filling the non-eligible, dropped pre-2020 tracts with NA
-  complete(GEOID = unique(all_tracts_classified$GEOID_TRACT_20), year = years)
+raw_acs_data <- map_dfr(years, ~pull_acs_data(.x)) |> 
+  complete(GEOID = all_2020_tracts, year = years)
 
 # 6. Calculate derived variables (cost burden, overcrowding, etc.) from the raw ACS data
 calc_cost_burden <- function(df) {
@@ -380,8 +337,8 @@ calc_facilities <- function(df) {
 calc_health <- function(df) {
   df |>
     mutate(
-      pop_under_65 = total_popE - pop_65_and_overE,
-      pop_uninsured = uninsured_under_34E + uninsured_under_65E,
+      pop_under_65 = pop_under_19E + pop_19_34E + pop_35_64E,
+      pop_uninsured = uninsured_under_19E + uninsured_19_34E + uninsured_35_64E,
       pct_uninsured = (pop_uninsured / pop_under_65) * 100
     ) |>
     select(GEOID, year, pct_uninsured)
@@ -391,7 +348,7 @@ calc_wealth <- function(df) {
   df |>
     mutate(
       median_hh_income = median_hh_incomeE,
-      pct_poverty = (poverty_totalE / total_popE) * 100,
+      pct_poverty = (poverty_totalE / poverty_universeE) * 100,
       pct_unemployed = (unemployedE / labor_force_totalE) * 100
     ) |>
     select(GEOID, year, median_hh_income, pct_poverty, pct_unemployed)
@@ -410,7 +367,7 @@ calc_demographics <- function(df) {
       pct_other_race = other_raceE / total_popE * 100,
       pct_mixed_race = mixed_raceE / total_popE * 100,
       pct_hispanic = hispanicE / total_popE * 100,
-      minority_proportion = (total_popE - whiteE) / total_popE,
+      minority_proportion = 1 - nh_whiteE / race_eth_totalE,
       bachelor_proportion = (m_bachelor_degreeE + m_masters_degreeE + m_professionalE + m_doctorateE +
         f_bachelor_degreeE + f_masters_degreeE + f_professionalE + f_doctorateE) / total_educatedE,
       pct_pt_change_minority = if_else(
@@ -433,10 +390,12 @@ dfdenominators <- raw_acs_data |>
     true_vacant = vacant_countE - vacant_seasonalE,
     # Tracts with more than 33% seasonal vacancy are considered unreliable
     highly_seasonal = if_else(vacant_seasonalE / vacant_countE > 0.33, TRUE, FALSE),
-    pct_grp_hsg = if_else(grp_hsg_totalE > 0, (grp_hsg_totalE / total_householdsE) * 100, 0)
+    pct_grp_hsg = if_else(grp_hsg_totalE > 0, (grp_hsg_totalE / total_householdsE) * 100, 0),
+    total_owners_no_mortgage = total_ownersE - total_owners_mE
   ) |>
   select(GEOID, year, total_pop = total_popE, total_households = total_householdsE, 
-         total_owners_m = total_owners_mE, total_owners_nm = total_owners_nmE, 
+         total_owners = total_ownersE, total_owners_m = total_owners_mE,
+         total_owners_no_mortgage, 
          total_renters = total_rentersE, total_vacant = true_vacant, highly_seasonal = highly_seasonal,
          pct_grp_hsg = pct_grp_hsg)
 
